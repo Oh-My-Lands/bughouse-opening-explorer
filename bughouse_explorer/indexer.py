@@ -2,8 +2,10 @@
 
 Replays each game's moves on a single-board engine and records, per ply, the *edge identity*
 (``moves``) and a *per-game fact* (``game_facts``) linking that game to the move it played from
-each position. All statistics (frequency, win-rate, rating, username/side) are computed later by
-the query server aggregating these facts — nothing is pre-aggregated here.
+each position. The facts are the source of truth: every statistic the explorer shows (frequency,
+win-rate, rating, username/side) is derived from them. Username-filtered views aggregate them
+live; the far more common no-username view is served from ``move_agg``, a summary this module
+maintains alongside the facts (see :func:`rebuild_move_agg` / :func:`update_move_agg`).
 
 Indexing is **incremental**: it processes only games that have no ``games_meta`` row yet, so a
 routine update after downloading a few new players is cheap and never re-reads the multi-GB raw
@@ -17,6 +19,8 @@ the whole build. With each batch fully materialized before it is processed, no r
 commit time, so the WAL is checkpoint-truncated after every flush and stays small.
 """
 
+import os
+
 from . import db
 from .engine import Board, label
 from .tcn import decode_tcn
@@ -28,6 +32,25 @@ DRAW_CODES = {
 
 # SQLite's default bound-parameter limit is 999; stay under it for the `uuid IN (...)` fetch.
 _UUID_CHUNK = 900
+
+
+def _open_writer(db_path):
+    """Open the database for writing, with the settings every build path shares.
+
+    Safe journaling: the irreplaceable raw store shares this file, so the old reckless
+    journal_mode=OFF is gone. The dominant cost is the Python move-replay, so WAL is ~free.
+
+    Temp files go beside the database rather than wherever SQLite's default search lands — the
+    bucketed move_agg rebuild sorts ~47M rows through an external sorter that spills ~1GB, and that
+    search commonly ends at /tmp, which is often a small RAM-backed tmpfs.
+    """
+    conn = db.connect(db_path)  # also ensures every table/index exists
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA mmap_size=0")  # keep RSS bounded on a multi-GB file
+    conn.execute("PRAGMA temp_store=FILE")
+    os.environ["SQLITE_TMPDIR"] = os.path.dirname(os.path.abspath(db_path)) or "."
+    return conn
 # Games materialized per read (bounds memory; the reader is closed before the batch is processed).
 _READ_BATCH = 5000
 
@@ -79,23 +102,30 @@ def _game_batches(conn, new_uuids):
             ).fetchall()
 
 
-def index(db_path, max_ply=40, rebuild=False, batch=50000, console=None):
+def index(db_path, max_ply=40, rebuild=False, batch=50000, vacuum=False, console=None):
     """Incrementally index ``db_path`` (or fully rebuild it). Returns a summary dict.
 
     The only large structure kept in RAM is the ``fen -> id`` cache, which grows with positions
     touched *this run* — small for an incremental update, the full set for a rebuild (same as the
     old standalone builder).
+
+    ``vacuum`` compacts the file at the end. A rebuild, and any run that migrated the schema, does
+    so regardless: both leave large stretches of the file free.
     """
-    conn = db.connect(db_path)  # also ensures every table/index exists
-    # Safe journaling: the irreplaceable raw store shares this file, so the old reckless
-    # journal_mode=OFF is gone. The dominant cost is the Python move-replay, so WAL is ~free.
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL")
-    conn.execute("PRAGMA mmap_size=0")  # keep RSS bounded on a multi-GB file
+    conn = _open_writer(db_path)
+    migrated = False
 
     if rebuild:
         db.drop_index(conn)
         db.create_index_schema(conn)
+    else:
+        # Bring an older database up to the current schema before indexing into it. Neither of
+        # these replays a game: the aggregate is rematerialized from the facts (migrate_move_agg
+        # clears the watermark, so the update_move_agg call at the end of this run does it) and the
+        # edge table is rewritten in place — minutes each, against hours for a --rebuild.
+        migrated = db.migrate_move_agg(conn)
+        if db.migrate_moves(conn):
+            migrated = True
 
     existing_ply = conn.execute("SELECT value FROM meta WHERE key = 'max_ply'").fetchone()
     if existing_ply is not None and int(existing_ply[0]) != max_ply:
@@ -210,43 +240,123 @@ def index(db_path, max_ply=40, rebuild=False, batch=50000, console=None):
         if progress is not None:
             progress.stop()
 
-    rebuild_move_agg(conn)
+    # Folds in only the games added this run. A bootstrap or a --rebuild has no watermark to
+    # resume from (drop_index clears it), which update_move_agg already handles by rebuilding the
+    # whole aggregate — so the two cases need no branch here.
+    update_move_agg(conn)
 
     n_edges = conn.execute("SELECT COUNT(*) FROM moves").fetchone()[0]
     n_facts = conn.execute("SELECT COUNT(*) FROM game_facts").fetchone()[0]
     n_games = conn.execute("SELECT COUNT(*) FROM games_meta").fetchone()[0]
 
-    if rebuild:
+    if rebuild or vacuum or migrated:
         # Compact/defragment the freshly-loaded index B-trees (streaming inserts land in non-key
-        # order). Free the fen cache and force temp storage to disk first: an in-memory VACUUM of
-        # the multi-GB file is what OOM-killed an earlier build.
+        # order) and hand back the pages a migration freed — a dropped table only marks its pages
+        # reusable, so without this the space never leaves the file. Free the fen cache first: an
+        # in-memory VACUUM of the multi-GB file is what OOM-killed an earlier build (temp storage
+        # is already forced to disk by _open_writer).
         ids.clear()
-        conn.execute("PRAGMA temp_store=FILE")
+        if console is not None:
+            console.print("Compacting the database (VACUUM); this takes a while on a large file...")
         conn.execute("VACUUM")
     conn.close()
     return {"new_games": n_new, "total_games": n_games, "edges": n_edges, "facts": n_facts}
 
 
-def rebuild_move_agg(conn):
-    """Rematerialize the ``move_agg`` summary table from game_facts at the RATING_FLOOR threshold.
+def reaggregate(db_path):
+    """Rematerialize ``move_agg`` alone, without touching the rest of the index.
 
-    Collapses ~47M facts to one row per (position, move) so the default unfiltered explorer view is
-    a keyed lookup. Run after every index pass since new games change the counts; it's a single
-    grouped scan (seconds), cheap next to indexing itself.
+    The summary is derived purely from ``game_facts``, so changing how it is keyed needs one
+    grouped scan of the facts (minutes) rather than a ``--rebuild``, which drops the whole index
+    layer and replays every game from its raw ``tcn`` (hours). This is the supported way to apply
+    a change to the rating bucketing.
+    """
+    conn = _open_writer(db_path)
+    db.migrate_move_agg(conn)
+    rows = rebuild_move_agg(conn)
+    conn.close()
+    return {"rows": rows}
+
+
+# The (position, move, rating bucket) -> win/draw/loss aggregate over game_facts. Games whose mean
+# rating is below RATING_FLOOR are excluded outright (the slider bottoms out at the floor, and the
+# live query paths apply the same predicate). ``extra`` narrows it to a slice of games for the
+# incremental path. The guard is written against the integer rating_sum, matching RATING_BUCKET_SQL.
+_AGG_SELECT = f"""
+    SELECT parent_id, move_id, {db.RATING_BUCKET_SQL} AS bucket, COUNT(*),
+           SUM(outcome = 0), SUM(outcome = 1), SUM(outcome = 2)
+    FROM game_facts
+    WHERE rating_sum >= {2 * db.RATING_FLOOR}{{extra}}
+    GROUP BY parent_id, move_id, bucket
+"""
+
+_AGG_INSERT = ("INSERT INTO move_agg "
+               "(parent_id, move_id, bucket, n, white_wins, black_wins, draws)")
+
+
+def _set_watermark(conn):
+    """Record which games, and which rating grid, move_agg now reflects."""
+    conn.execute(
+        "INSERT OR REPLACE INTO meta VALUES (?, "
+        "(SELECT COALESCE(MAX(game_id), -1) FROM games_meta))", (db.MOVE_AGG_WATERMARK,)
+    )
+    conn.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)",
+                 (db.MOVE_AGG_GRID, db.rating_grid()))
+
+
+def rebuild_move_agg(conn):
+    """Rematerialize the whole ``move_agg`` summary from game_facts; returns the row count.
+
+    Collapses every fact to one row per (position, move, rating bucket) so any position of the
+    explorer's rating slider is a keyed lookup. This is O(all facts) — a full DELETE + grouped scan
+    — so it is reserved for a bootstrap/rebuild, when the table must be built from nothing; routine
+    updates take the cheap ``update_move_agg`` path. Resets the resume watermark to match the
+    freshly built table.
+
+    Note the grouped scan cannot be streamed off game_facts' primary key (``bucket`` isn't in it),
+    so SQLite sorts every fact through an external sorter — see _open_writer for where it spills.
     """
     with conn:
         conn.execute("DELETE FROM move_agg")
+        # rowcount on the INSERT..SELECT is the row count we would otherwise have to COUNT(*) back
+        # out of a 32M-row WITHOUT ROWID table, which has no narrow index to count through (~15s).
+        rows = conn.execute(_AGG_INSERT + _AGG_SELECT.format(extra="")).rowcount
+        _set_watermark(conn)
+    return rows
+
+
+def update_move_agg(conn):
+    """Fold only the games added since the last pass into ``move_agg`` — an incremental update.
+
+    Aggregates just the facts for games newer than the watermark and adds them onto the existing
+    rows, so the cost is O(new facts) instead of O(all facts): the ``game_id >`` range is served by
+    idx_facts_game, and new game_ids are the contiguous top of that index. The aggregate and the
+    watermark advance in one transaction, so the update is atomic and self-healing.
+
+    Falls back to a full rebuild when there is no baseline to fold onto: a brand-new or rebuilt db,
+    one whose move_agg predates the watermark, or one whose aggregate was built on a different
+    rating grid — in that last case the buckets on disk no longer mean what rating_bucket() says
+    they do, so the summary has to be rematerialized rather than added to.
+    """
+    row = conn.execute("SELECT value FROM meta WHERE key = ?", (db.MOVE_AGG_WATERMARK,)).fetchone()
+    grid = conn.execute("SELECT value FROM meta WHERE key = ?", (db.MOVE_AGG_GRID,)).fetchone()
+    if row is None or grid is None or grid[0] != db.rating_grid():
+        rebuild_move_agg(conn)
+        return
+    with conn:
+        # The conflict target carries `bucket`, so a new game at a rating no earlier game of this
+        # edge had inserts its own bucket row instead of accumulating into a neighbouring one.
         conn.execute(
-            """
-            INSERT INTO move_agg (parent_id, move_id, n, white_wins, black_wins, draws)
-            SELECT parent_id, move_id, COUNT(*),
-                   SUM(outcome = 0), SUM(outcome = 1), SUM(outcome = 2)
-            FROM game_facts
-            WHERE rating_sum / 2.0 >= :floor
-            GROUP BY parent_id, move_id
+            _AGG_INSERT + _AGG_SELECT.format(extra=" AND game_id > :wm") + """
+            ON CONFLICT(parent_id, move_id, bucket) DO UPDATE SET
+                n          = n + excluded.n,
+                white_wins = white_wins + excluded.white_wins,
+                black_wins = black_wins + excluded.black_wins,
+                draws      = draws + excluded.draws
             """,
-            {"floor": db.RATING_FLOOR},
+            {"wm": int(row[0])},
         )
+        _set_watermark(conn)
 
 
 def _make_progress(console, total):

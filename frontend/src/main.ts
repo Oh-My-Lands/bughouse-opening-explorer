@@ -29,19 +29,25 @@ let root: Node = makeRoot(rootId, START_FEN);
 let current: Node = root;
 let orientation: "white" | "black" = "white";
 let cg: Api;
-let currentMoves: MoveRow[] = [];
+let currentMoves: MoveRow[] = []; // every continuation the server returned for this position
 
-// Rating filter: show games whose mean rating is >= ratingMin. The floor means "any".
-const RATING_MIN = 1000;
-const RATING_MAX = 3000;
-const RATING_STEP = 50;
-let ratingMin = RATING_MIN;
+// The subset the Min-games slider lets through. Derived, not stored, so it can never go stale
+// against `currentMoves` or `minGames`; it drives the table, the share percentages and which
+// pieces are draggable, so hidden rows are hidden everywhere.
+const visibleMoves = (): MoveRow[] => currentMoves.filter((m) => m.n >= minGames);
 
-// Min-games filter: hide continuations played in fewer than `minGames` games. This is a live query
-// param (nothing is pruned from the DB by frequency), so dragging it just changes the threshold.
+// Rating filter: show games whose mean rating is >= ratingMin. The floor means "any", and the
+// view opens at 2500 rather than at the floor. The slider's stops must line up with the rating
+// buckets the server precomputed, or every query misses the fast path — so the grid is read from
+// /api/meta (move_agg_grid) rather than fixed here; these are only the pre-hydration fallback.
+let ratingGrid = { min: 1000, max: 3000, step: 50 };
+let ratingMin = 2500;
+
+// Min-games filter: hide continuations played in fewer than `minGames` games. Purely a display
+// filter, applied in the browser to the rows already fetched — the server always sends them all.
 const MIN_GAMES_MIN = 1;
 const MIN_GAMES_MAX = 10;
-let minGames = 5;
+let minGames = MIN_GAMES_MIN;
 
 // Username filter: empty = no filter. White/Black match the corresponding seat (both = a pairing).
 let whiteFilter = "";
@@ -59,9 +65,7 @@ function pickPlayer(name: string, side: "white" | "black"): void {
 function currentFilters(): Filters {
   const white = whiteFilter.trim() || undefined;
   const black = blackFilter.trim() || undefined;
-  // The min-games slider is the single source of truth in every case (including username filters):
-  // to see a specific player's one-off lines, drag the slider down to 1.
-  return { white, black, minGames };
+  return { white, black };
 }
 
 const $ = (id: string) => document.getElementById(id)!;
@@ -103,39 +107,52 @@ function onVariation(): boolean {
   return false;
 }
 
+// Threefold repetition: chess.com ends bughouse games there, so the line is terminal.
+function isTerminal(): boolean {
+  return repetitionCount() >= 3;
+}
+
+// Repaint what the min-games slider affects — the continuations panel and which pieces can be
+// dragged. Kept separate from fetching so dragging the slider costs no query: the server sends
+// every continuation and `visibleMoves` filters locally. `board` carries any other board changes
+// so a navigation still updates chessground exactly once.
+function paintMoves(board: Parameters<Api["set"]>[0] = {}): void {
+  const moves = visibleMoves();
+  cg.set({
+    ...board,
+    movable: { free: false, color: turnColor(current.fen), dests: dests(moves) },
+  });
+  if (isTerminal()) {
+    renderRepetitionTerminal($("explorer"));
+  } else {
+    renderMoves($("explorer"), moves, navigateTo, minGames);
+  }
+}
+
 async function render(): Promise<void> {
   const n = current;
-  const color = turnColor(n.fen);
+  const terminal = isTerminal();
   const filters = currentFilters();
-  const reps = repetitionCount();
-  const terminal = reps >= 3; // threefold repetition: the game would end here
 
+  // Independent queries, so start the games fetch before awaiting the moves one — the games panel
+  // has no precomputed summary and is much the slower of the two.
+  const gamesPending = positionGames(n.id, ratingMin, filters);
   // No continuations past a terminal position, so nothing is draggable either.
   currentMoves = terminal ? [] : await positionMoves(n.id, ratingMin, filters);
 
-  cg.set({
+  paintMoves({
     fen: n.fen.split(" ")[0],
     orientation,
-    turnColor: color,
+    turnColor: turnColor(n.fen),
     lastMove: n.lastMove as Key[] | undefined,
-    movable: {
-      free: false,
-      color,
-      dests: dests(currentMoves),
-    },
   });
 
-  if (terminal) {
-    renderRepetitionTerminal($("explorer"));
-  } else {
-    renderMoves($("explorer"), currentMoves, navigateTo, minGames);
-  }
   renderMoveList($("movelist"), root, current, jumpTo, terminal);
   // The node-action buttons only apply where they'd do something: Delete needs a move to delete,
   // Promote needs the current line to actually be a variation.
   ($("delete-node") as HTMLButtonElement).disabled = !current.parent;
   ($("promote-node") as HTMLButtonElement).disabled = !onVariation();
-  renderGames($("games"), await positionGames(n.id, ratingMin, filters), pickPlayer);
+  renderGames($("games"), await gamesPending, pickPlayer);
 }
 
 function navigateTo(m: MoveRow): void {
@@ -163,7 +180,7 @@ function navigateTo(m: MoveRow): void {
 
 // Dragging a piece: resolve to a data move (queen-preferred for promotions).
 function onBoardMove(orig: Key, dest: Key): void {
-  const candidates = currentMoves.filter(
+  const candidates = visibleMoves().filter(
     (m) => m.from_sq === orig && m.to_sq === dest
   );
   if (!candidates.length) return;
@@ -304,18 +321,26 @@ function makeCursorOnly(slider: HTMLInputElement): void {
   });
 }
 
-// Wire the minimum-rating slider and its live readout. Also fetch meta once so renderMoves's
-// empty-state message (max_ply / min_games) has data to show.
+// Wire the minimum-rating slider and its live readout. Also fetch meta once, for the root position
+// id, the bucket grid the slider must line up with, and the max_ply renderMoves's empty state cites.
 async function setupRatingFilter(): Promise<void> {
   const m = await meta();
   rootId = Number(m.root_id);
   root = makeRoot(rootId, START_FEN); // now that rootId is known, give the root its real position id
   current = root;
+  // "floor/ceil/step" of the rating buckets move_agg was actually built with, so every stop of the
+  // slider is a bucket edge and hits the precomputed fast path. Absent on a database indexed before
+  // bucketing existed — the built-in default then stands in until the next index pass.
+  const grid = m.move_agg_grid?.split("/").map(Number);
+  if (grid?.length === 3 && grid.every((v) => Number.isFinite(v))) {
+    ratingGrid = { min: grid[0], max: grid[1], step: grid[2] };
+    ratingMin = Math.min(Math.max(ratingMin, ratingGrid.min), ratingGrid.max);
+  }
   const slider = $("rating-min") as HTMLInputElement;
   const readout = $("rating-readout");
-  slider.min = String(RATING_MIN);
-  slider.max = String(RATING_MAX);
-  slider.step = String(RATING_STEP);
+  slider.min = String(ratingGrid.min);
+  slider.max = String(ratingGrid.max);
+  slider.step = String(ratingGrid.step);
   slider.value = String(ratingMin);
   makeCursorOnly(slider);
   const updateReadout = () => {
@@ -332,7 +357,9 @@ async function setupRatingFilter(): Promise<void> {
   });
 }
 
-// Wire the min-games slider and its live readout (mirrors setupRatingFilter).
+// Wire the min-games slider and its live readout. Unlike the rating filter this never queries:
+// the rows are already in hand, so every step just re-filters them (see paintMoves) — hence no
+// debounce either.
 function setupMinGamesFilter(): void {
   const slider = $("min-games") as HTMLInputElement;
   const readout = $("min-games-readout");
@@ -344,12 +371,10 @@ function setupMinGamesFilter(): void {
     readout.textContent = `Min games ${minGames}`;
   };
   updateReadout();
-  let timer: number | undefined;
   slider.addEventListener("input", () => {
     minGames = Number(slider.value);
     updateReadout();
-    clearTimeout(timer);
-    timer = window.setTimeout(render, 150);
+    paintMoves();
   });
 }
 

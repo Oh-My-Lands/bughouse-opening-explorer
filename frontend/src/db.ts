@@ -18,10 +18,10 @@ async function api<T>(
 }
 
 // Username/side filter: match the White seat, the Black seat, or both (an exact pairing).
+// Min-games is deliberately not here — it is applied in the browser (see main.ts), not queried.
 export interface Filters {
   white?: string;
   black?: string;
-  minGames?: number;
 }
 
 export interface MoveRow {
@@ -57,8 +57,7 @@ export function positionMoves(
   filters: Filters = {}
 ): Promise<MoveRow[]> {
   return api<MoveRow[]>("moves", {
-    pid, rmin: ratingMin,
-    white: filters.white, black: filters.black, min_games: filters.minGames,
+    pid, rmin: ratingMin, white: filters.white, black: filters.black,
   });
 }
 

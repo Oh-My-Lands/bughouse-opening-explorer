@@ -66,10 +66,11 @@ def _download(username, db_path, since, until, force_refresh):
     return summary
 
 
-def _index(db_path, max_ply, rebuild):
+def _index(db_path, max_ply, rebuild, vacuum=False):
     """Shared index body used by both `index` and `update`. Returns the summary dict."""
     try:
-        summary = indexer.index(db_path, max_ply=max_ply, rebuild=rebuild, console=console)
+        summary = indexer.index(db_path, max_ply=max_ply, rebuild=rebuild,
+                                vacuum=vacuum, console=console)
     except ValueError as exc:
         console.print(f"[red]{exc}[/red]")
         sys.exit(1)
@@ -106,9 +107,19 @@ def download(username, db_path, since, until, force_refresh):
               help="Plies recorded per game.")
 @click.option("--rebuild", is_flag=True,
               help="Drop and rebuild the whole index from the raw games (needed to change --max-ply).")
-def index(db_path, max_ply, rebuild):
+@click.option("--rebuild-agg", is_flag=True,
+              help="Rematerialize only the move_agg summary from the existing facts (minutes), "
+                   "without reindexing games (hours). Use after a change to the rating bucketing.")
+@click.option("--vacuum", is_flag=True,
+              help="Compact the database file afterwards, returning free pages to the filesystem. "
+                   "Implied by --rebuild and by any run that migrates the schema.")
+def index(db_path, max_ply, rebuild, rebuild_agg, vacuum):
     """Incrementally build the position-graph index from the downloaded games."""
-    _index(db_path, max_ply, rebuild)
+    if rebuild_agg:
+        summary = indexer.reaggregate(db_path)
+        console.print(f"[green]Rebuilt move_agg.[/green] {summary['rows']} rows.")
+        return
+    _index(db_path, max_ply, rebuild, vacuum)
 
 
 @main.command()

@@ -176,6 +176,15 @@ function resultBadge(g: GameRow): string {
   return "½–½"; // draw
 }
 
+const VIEWER_BASE = "https://bughouse.aronteh.com/";
+
+// chess.com stores no bughouse viewer; its live-game URLs end in the numeric game id, which
+// ellipsoul's viewer takes as ?gameId=. Fall back to the original URL if no id is present.
+function viewerUrl(chessComUrl: string): string {
+  const id = chessComUrl.match(/(\d+)\/?\s*$/)?.[1];
+  return id ? `${VIEWER_BASE}?gameId=${id}` : chessComUrl;
+}
+
 function playerButton(
   name: string,
   rating: number,
@@ -215,7 +224,7 @@ export function renderGames(
 
     const link = document.createElement("a");
     link.className = "result";
-    link.href = g.url;
+    link.href = viewerUrl(g.url);
     link.target = "_blank";
     link.rel = "noopener";
     link.textContent = `${resultBadge(g)} ↗`;
